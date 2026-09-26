@@ -1,7 +1,5 @@
 use crate::vehicle::Vehicle;
 
-/// Accumulates the metrics required by the spec, updated as vehicles
-/// exit the map and whenever a safety-distance violation is detected.
 pub struct Statistics {
     pub vehicles_passed: u32,
     pub max_velocity: f64,
@@ -23,8 +21,6 @@ impl Statistics {
         }
     }
 
-    /// Call once when a vehicle leaves the map (its final velocity and
-    /// elapsed time both become part of the running max/min).
     pub fn record_exit(&mut self, vehicle: &Vehicle) {
         self.vehicles_passed += 1;
 
@@ -40,7 +36,6 @@ impl Statistics {
         self.close_calls += 1;
     }
 
-    /// Text summary shown in the end-of-simulation window (Esc key).
     pub fn summary(&self) -> String {
         if self.vehicles_passed == 0 {
             return "No vehicles passed the intersection.".to_string();

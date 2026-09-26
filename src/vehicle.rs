@@ -80,9 +80,14 @@ impl Vehicle {
     pub fn update(&mut self, dt: f64) {
         let step = self.velocity * dt;
 
-        if !self.in_box && in_conflict_box(self.x, self.y) {
-            self.in_box = true;
-            self.state = VehicleState::InIntersection;
+        if in_conflict_box(self.x, self.y) {
+            if !self.in_box {
+                self.in_box = true;
+                self.state = VehicleState::InIntersection;
+            }
+        } else if self.in_box {
+            self.in_box = false;
+            self.state = VehicleState::Exiting;
         }
         if self.in_box && self.d < self.l {
             self.d = (self.d + step).min(self.l);

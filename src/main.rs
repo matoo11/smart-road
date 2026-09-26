@@ -25,8 +25,10 @@ fn main() -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
 
+    let _image_context = sdl2::image::init(sdl2::image::InitFlag::PNG)?;
     let canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
-    let mut renderer = Renderer::new(canvas)?;
+    let texture_creator = canvas.texture_creator();
+    let mut renderer = Renderer::new(canvas, &texture_creator)?;
 
     let mut event_pump = sdl_context.event_pump()?;
 
@@ -78,9 +80,6 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-/// Stand-in for the "statistics window" required by the spec. TODO:
-/// render this with sdl2_ttf in its own window/overlay instead of the
-/// terminal, once fonts are added under assets/.
 fn print_end_of_simulation_summary(stats: &Statistics) {
     println!("\n===== Simulation Statistics =====");
     println!("{}", stats.summary());

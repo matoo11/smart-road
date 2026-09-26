@@ -3,9 +3,6 @@ use sdl2::keyboard::Keycode;
 
 use crate::vehicle::Direction;
 
-/// Translates a raw SDL event into a game-level action. Keeping this
-/// mapping in one place makes it easy to test / rebind independently
-/// of the main loop.
 pub enum Action {
     Spawn(Direction),
     ToggleRandom,
@@ -21,10 +18,10 @@ pub fn map_event(event: &Event) -> Action {
             repeat: false,
             ..
         } => match keycode {
-            Keycode::Up => Action::Spawn(Direction::South), // south -> north
-            Keycode::Down => Action::Spawn(Direction::North), // north -> south
-            Keycode::Right => Action::Spawn(Direction::West), // west -> east
-            Keycode::Left => Action::Spawn(Direction::East), // east -> west
+            Keycode::Up => Action::Spawn(Direction::South),
+            Keycode::Down => Action::Spawn(Direction::North),
+            Keycode::Right => Action::Spawn(Direction::West),
+            Keycode::Left => Action::Spawn(Direction::East),
             Keycode::R => Action::ToggleRandom,
             Keycode::Escape => Action::Quit,
             _ => Action::None,

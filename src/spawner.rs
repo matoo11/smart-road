@@ -6,9 +6,6 @@ use rand::seq::SliceRandom;
 use crate::config::SPAWN_COOLDOWN_MS;
 use crate::vehicle::{Direction, Route};
 
-/// Debounces spawn requests per approach so holding/spamming a key
-/// doesn't stack vehicles on top of each other, and drives the R
-/// (continuous random) mode.
 pub struct Spawner {
     last_spawn: HashMap<Direction, Instant>,
     pub random_mode: bool,
@@ -22,8 +19,6 @@ impl Spawner {
         }
     }
 
-    /// Returns Some(route) if `origin` is off cooldown, picking a
-    /// uniformly random route for the new vehicle's lane.
     pub fn try_spawn(&mut self, origin: Direction) -> Option<Route> {
         let now = Instant::now();
         let cooldown = Duration::from_millis(SPAWN_COOLDOWN_MS);
@@ -38,8 +33,6 @@ impl Spawner {
         Some(random_route())
     }
 
-    /// Called once per tick while `random_mode` is on; internally
-    /// respects the same per-approach cooldown as manual spawns.
     pub fn try_random_spawn(&mut self) -> Option<(Direction, Route)> {
         if !self.random_mode {
             return None;
