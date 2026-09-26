@@ -1,10 +1,13 @@
 use sdl2::image::LoadTexture;
 use sdl2::pixels::Color;
 use sdl2::rect::Rect;
-use sdl2::render::{Canvas, Texture, TextureCreator};
+use sdl2::render::{BlendMode, Canvas, Texture, TextureCreator};
+use sdl2::ttf::{Font, Sdl2TtfContext};
 use sdl2::video::{Window, WindowContext};
 
 use crate::config::*;
+use crate::physics;
+use crate::stats::Statistics;
 use crate::vehicle::Vehicle;
 
 const GRASS_COLOR: Color = Color::RGB(30, 32, 38);
@@ -13,6 +16,12 @@ const CONFLICT_ZONE_COLOR: Color = Color::RGB(58, 58, 64);
 const CURB_COLOR: Color = Color::RGB(150, 148, 140);
 const LANE_DASH_COLOR: Color = Color::RGB(220, 220, 210);
 const MEDIAN_COLOR: Color = Color::RGB(224, 178, 62);
+const TEXT_COLOR: Color = Color::RGB(235, 235, 235);
+const HUD_COLOR: Color = Color::RGB(255, 90, 80);
+const PANEL_COLOR: Color = Color::RGBA(0, 0, 0, 170);
+const DEBUG_BOX_COLOR: Color = Color::RGBA(0, 255, 0, 80);
+const DEBUG_RADAR_COLOR: Color = Color::RGBA(255, 0, 0, 40);
+const DEBUG_ZONE_COLOR: Color = Color::RGBA(255, 255, 0, 25);
 
 struct CarSprite {
     src: Rect,
@@ -20,24 +29,104 @@ struct CarSprite {
     dst_h: u32,
 }
 
+// Drawn at exactly the vehicle's collision footprint (see config.rs).
 fn car_sprite(angle: f64) -> CarSprite {
-    match (angle / 90.0).round() as i64 & 3 {
-        0 => CarSprite { src: Rect::new(1, 177, 87, 58), dst_w: 57, dst_h: 38 },
-        1 => CarSprite { src: Rect::new(1, 15, 78, 74), dst_w: 51, dst_h: 48 },
-        2 => CarSprite { src: Rect::new(1, 104, 87, 58), dst_w: 57, dst_h: 38 },
-        _ => CarSprite { src: Rect::new(1, 250, 78, 74), dst_w: 51, dst_h: 48 },
-    }
+    let side = (SIDE_VIEW_W as u32, SIDE_VIEW_H as u32);
+    let front = (FRONT_VIEW_W as u32, FRONT_VIEW_H as u32);
+    let (src, (dst_w, dst_h)) = match (angle / 90.0).round() as i64 & 3 {
+        0 => (Rect::new(1, 177, 87, 58), side),
+        1 => (Rect::new(1, 15, 78, 74), front),
+        2 => (Rect::new(1, 104, 87, 58), side),
+        _ => (Rect::new(1, 250, 78, 74), front),
+    };
+    CarSprite { src, dst_w, dst_h }
 }
 
 pub struct Renderer<'a> {
     pub canvas: Canvas<Window>,
+    texture_creator: &'a TextureCreator<WindowContext>,
     car_texture: Texture<'a>,
+    font: Font<'a, 'static>,
+    title_font: Font<'a, 'static>,
 }
 
 impl<'a> Renderer<'a> {
-    pub fn new(canvas: Canvas<Window>, texture_creator: &'a TextureCreator<WindowContext>) -> Result<Self, String> {
+    pub fn new(
+        mut canvas: Canvas<Window>,
+        texture_creator: &'a TextureCreator<WindowContext>,
+        ttf: &'a Sdl2TtfContext,
+    ) -> Result<Self, String> {
+        canvas.set_blend_mode(BlendMode::Blend);
         let car_texture = texture_creator.load_texture(CAR_SPRITE_PATH)?;
-        Ok(Renderer { canvas, car_texture })
+        let font = ttf.load_font(FONT_PATH, 16)?;
+        let title_font = ttf.load_font(FONT_PATH, 34)?;
+        Ok(Renderer {
+            canvas,
+            texture_creator,
+            car_texture,
+            font,
+            title_font,
+        })
+    }
+
+    fn draw_text(&mut self, text: &str, x: i32, y: i32, color: Color, title: bool) -> Result<(), String> {
+        let font = if title { &self.title_font } else { &self.font };
+        let surface = font.render(text).blended(color).map_err(|e| e.to_string())?;
+        let texture = self
+            .texture_creator
+            .create_texture_from_surface(&surface)
+            .map_err(|e| e.to_string())?;
+        let q = texture.query();
+        self.canvas.copy(&texture, None, Rect::new(x, y, q.width, q.height))
+    }
+
+    /// Live statistics in the top-left corner while the simulation runs.
+    pub fn draw_hud(&mut self, stats: &Statistics, fps: f64, vehicles: usize, random_mode: bool) {
+        let mut lines = vec![format!("FPS: {:.0}", fps), format!("On road: {}", vehicles)];
+        lines.extend(stats.lines());
+        lines.push(format!("Random (R): {}", if random_mode { "on" } else { "off" }));
+        lines.push("P pause  D debug  Esc stats".to_string());
+
+        self.canvas.set_draw_color(PANEL_COLOR);
+        self.canvas.fill_rect(Rect::new(6, 6, 300, lines.len() as u32 * 20 + 10)).ok();
+        for (i, line) in lines.iter().enumerate() {
+            self.draw_text(line, 14, 12 + i as i32 * 20, HUD_COLOR, false).ok();
+        }
+    }
+
+    pub fn draw_paused(&mut self) {
+        self.draw_text("PAUSED - press P to continue", CENTER_X as i32 - 250, CENTER_Y as i32 - 20, TEXT_COLOR, true)
+            .ok();
+    }
+
+    /// Collision boxes (green), radar sweep (red) and the conflict zone (yellow).
+    pub fn draw_debug(&mut self, vehicles: &[Vehicle]) {
+        let to_rect = |r: physics::Rect| Rect::new(r.0 as i32, r.1 as i32, r.2 as u32, r.3 as u32);
+
+        self.canvas.set_draw_color(DEBUG_ZONE_COLOR);
+        self.canvas.fill_rect(to_rect(physics::conflict_box())).ok();
+
+        for v in vehicles {
+            self.canvas.set_draw_color(DEBUG_RADAR_COLOR);
+            for r in v.radar_boxes() {
+                self.canvas.fill_rect(to_rect(r)).ok();
+            }
+            self.canvas.set_draw_color(DEBUG_BOX_COLOR);
+            self.canvas.fill_rect(to_rect(v.bounding_box())).ok();
+        }
+    }
+
+    /// The end-of-simulation statistics window shown after Esc.
+    pub fn draw_stats_screen(&mut self, stats: &Statistics) {
+        self.canvas.set_draw_color(GRASS_COLOR);
+        self.canvas.clear();
+
+        let x = CENTER_X as i32 - 200;
+        self.draw_text("Statistics", x, 200, TEXT_COLOR, true).ok();
+        for (i, line) in stats.lines().iter().enumerate() {
+            self.draw_text(line, x, 270 + i as i32 * 32, HUD_COLOR, false).ok();
+        }
+        self.draw_text("Press Esc again to exit", x, 560, TEXT_COLOR, false).ok();
     }
 
     pub fn clear(&mut self) {

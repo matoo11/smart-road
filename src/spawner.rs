@@ -1,35 +1,28 @@
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use rand::seq::SliceRandom;
 
-use crate::config::SPAWN_COOLDOWN_MS;
+use crate::config::RANDOM_SPAWN_INTERVAL_MS;
 use crate::vehicle::{Direction, Route};
 
+/// Picks routes for new vehicles. Key presses spawn immediately (the
+/// intersection manager rejects a spawn that would land on top of, or too
+/// close behind, another vehicle); random mode spawns at a steady pace the
+/// intersection can absorb without vehicles having to stop.
 pub struct Spawner {
-    last_spawn: HashMap<Direction, Instant>,
     pub random_mode: bool,
+    last_random: Option<Instant>,
 }
 
 impl Spawner {
     pub fn new() -> Self {
         Spawner {
-            last_spawn: HashMap::new(),
             random_mode: false,
+            last_random: None,
         }
     }
 
-    pub fn try_spawn(&mut self, origin: Direction) -> Option<Route> {
-        let now = Instant::now();
-        let cooldown = Duration::from_millis(SPAWN_COOLDOWN_MS);
-
-        if let Some(last) = self.last_spawn.get(&origin) {
-            if now.duration_since(*last) < cooldown {
-                return None;
-            }
-        }
-
-        self.last_spawn.insert(origin, now);
+    pub fn try_spawn(&mut self, _origin: Direction) -> Option<Route> {
         Some(random_route())
     }
 
@@ -37,8 +30,13 @@ impl Spawner {
         if !self.random_mode {
             return None;
         }
-        let origin = random_direction();
-        self.try_spawn(origin).map(|route| (origin, route))
+        let now = Instant::now();
+        let interval = Duration::from_millis(RANDOM_SPAWN_INTERVAL_MS);
+        if self.last_random.is_some_and(|t| now.duration_since(t) < interval) {
+            return None;
+        }
+        self.last_random = Some(now);
+        Some((random_direction(), random_route()))
     }
 }
 

@@ -6,6 +6,9 @@ use crate::vehicle::Direction;
 pub enum Action {
     Spawn(Direction),
     ToggleRandom,
+    TogglePause,
+    ToggleDebug,
+    Escape,
     Quit,
     None,
 }
@@ -23,7 +26,9 @@ pub fn map_event(event: &Event) -> Action {
             Keycode::Right => Action::Spawn(Direction::West),
             Keycode::Left => Action::Spawn(Direction::East),
             Keycode::R => Action::ToggleRandom,
-            Keycode::Escape => Action::Quit,
+            Keycode::P => Action::TogglePause,
+            Keycode::D => Action::ToggleDebug,
+            Keycode::Escape => Action::Escape,
             _ => Action::None,
         },
         _ => Action::None,

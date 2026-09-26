@@ -1,174 +1,376 @@
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
 use crate::config::*;
-use crate::physics::{distance_to_box_entry, is_safe_distance};
+use crate::physics::{conflict_box, rects_within, Rect};
 use crate::stats::Statistics;
-use crate::vehicle::{Direction, Route, Vehicle, VehicleState};
+use crate::vehicle::{path_samples, Direction, Plan, Route, SpeedTier, Vehicle};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Tier {
-    Stop,
-    Slow,
-    Medium,
-    Fast,
+const DIRECTIONS: [Direction; 4] = [Direction::North, Direction::South, Direction::East, Direction::West];
+const ROUTES: [Route; 3] = [Route::Left, Route::Straight, Route::Right];
+
+fn lane_slot(o: Direction, r: Route) -> usize {
+    let d = DIRECTIONS.iter().position(|x| *x == o).unwrap();
+    let r = ROUTES.iter().position(|x| *x == r).unwrap();
+    d * 3 + r
 }
 
-impl Tier {
-    fn velocity(self) -> f64 {
-        match self {
-            Tier::Stop => VELOCITY_STOP,
-            Tier::Slow => VELOCITY_SLOW,
-            Tier::Medium => VELOCITY_MEDIUM,
-            Tier::Fast => VELOCITY_FAST,
+/// Two vehicles closer than this (box to box) count as sharing road space
+/// when the conflict zones are worked out. Must stay below the 6px between
+/// vehicles in neighbouring lanes, or parallel lanes register as conflicts.
+const ZONE_MARGIN: f64 = 4.0;
+/// Minimum time between one vehicle leaving a conflict zone and a crossing
+/// vehicle entering its side of it.
+const WINDOW_BUFFER: f64 = 0.15;
+/// A planned vehicle this far behind schedule (before the intersection)
+/// gives up its reservation and plans again.
+const LATE_TOLERANCE: f64 = 1.0;
+/// Speed profiles a booking can use on the approach: (first, second) tier.
+const PLAN_PROFILES: [(SpeedTier, SpeedTier); 6] = [
+    (SpeedTier::Full, SpeedTier::Full),
+    (SpeedTier::Full, SpeedTier::Half),
+    (SpeedTier::Full, SpeedTier::Quarter),
+    (SpeedTier::Half, SpeedTier::Half),
+    (SpeedTier::Half, SpeedTier::Quarter),
+    (SpeedTier::Quarter, SpeedTier::Quarter),
+];
+/// How many places along the approach a two-tier profile may switch.
+const SWITCH_POINTS: usize = 8;
+/// Distance a follower keeps behind its leader's planned position, so its
+/// radar never has to intervene.
+const HEADWAY: f64 = SIDE_VIEW_W + HALF_SPEED_GAP + 4.0;
+/// Within this much of the headway an unbooked follower matches its
+/// leader's speed instead of closing in.
+const FOLLOW_BAND: f64 = 30.0;
+/// Unbooked vehicles treat their stop line as this many times closer than
+/// it is, so they slow down early rather than braking at the last moment.
+const UNPLANNED_CAUTION: f64 = 3.0;
+
+struct RouteTables {
+    /// zones[i][j]: stretch of route i's path (as path distances) where a
+    /// vehicle on it could touch a vehicle on route j.
+    zones: [[Option<(f64, f64)>; 12]; 12],
+    first_start: [f64; 12],
+    last_end: [f64; 12],
+}
+
+/// Conflict zones between every pair of routes, worked out once from the
+/// paths the vehicles actually drive.
+fn tables() -> &'static RouteTables {
+    static TABLES: OnceLock<RouteTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let (bx, by, bw, bh) = conflict_box();
+        let pad = SIDE_VIEW_W * 2.0;
+        let near_box = (bx - pad, by - pad, bw + 2.0 * pad, bh + 2.0 * pad);
+
+        let fine: Vec<Vec<(f64, Rect)>> = (0..12)
+            .map(|k| {
+                path_samples(DIRECTIONS[k / 3], ROUTES[k % 3], 1.0)
+                    .into_iter()
+                    .filter(|(_, b)| rects_within(*b, near_box, 0.0))
+                    .collect()
+            })
+            .collect();
+
+        let mut t = RouteTables {
+            zones: [[None; 12]; 12],
+            first_start: [f64::INFINITY; 12],
+            last_end: [0.0; 12],
+        };
+        for i in 0..12 {
+            for j in 0..12 {
+                if i == j {
+                    continue;
+                }
+                let hits = fine[i]
+                    .iter()
+                    .filter(|(_, a)| fine[j].iter().step_by(2).any(|(_, b)| rects_within(*a, *b, ZONE_MARGIN)));
+                let mut zone: Option<(f64, f64)> = None;
+                for (s, _) in hits {
+                    zone = Some(match zone {
+                        None => (*s, *s),
+                        Some((lo, hi)) => (lo.min(*s), hi.max(*s)),
+                    });
+                }
+                if let Some((lo, hi)) = zone {
+                    let z = (lo - 1.0, hi + 1.0);
+                    t.zones[i][j] = Some(z);
+                    t.first_start[i] = t.first_start[i].min(z.0);
+                    t.last_end[i] = t.last_end[i].max(z.1);
+                }
+            }
         }
-    }
+        t
+    })
 }
 
-fn opposite(d: Direction) -> Direction {
-    match d {
-        Direction::North => Direction::South,
-        Direction::South => Direction::North,
-        Direction::East => Direction::West,
-        Direction::West => Direction::East,
-    }
-}
-
+#[cfg(test)]
 fn paths_cross(o1: Direction, r1: Route, o2: Direction, r2: Route) -> bool {
-    use Direction::*;
-    use Route::*;
+    tables().zones[lane_slot(o1, r1)][lane_slot(o2, r2)].is_some()
+}
 
-    if r1 == Right || r2 == Right || o1 == o2 {
-        return false;
-    }
-    if opposite(o1) == o2 {
-        return r1 != r2;
-    }
-    !matches!(
-        (o1, r1, o2, r2),
-        (North, Straight, East, Left)
-            | (East, Left, North, Straight)
-            | (North, Left, West, Straight)
-            | (West, Straight, North, Left)
-            | (South, Left, East, Straight)
-            | (East, Straight, South, Left)
-            | (South, Straight, West, Left)
-            | (West, Left, South, Straight)
-    )
+fn same_lane(a: &Vehicle, b: &Vehicle) -> bool {
+    a.origin == b.origin && a.route == b.route
 }
 
 pub struct IntersectionManager {
     pub vehicles: Vec<Vehicle>,
     next_id: u64,
+    time: f64,
+    rng: StdRng,
+    close_call_pairs: HashSet<(u64, u64)>,
+    collision_pairs: HashSet<(u64, u64)>,
 }
 
 impl IntersectionManager {
     pub fn new() -> Self {
+        Self::with_rng(StdRng::from_entropy())
+    }
+
+    fn with_rng(rng: StdRng) -> Self {
         IntersectionManager {
             vehicles: Vec::new(),
             next_id: 0,
+            time: 0.0,
+            rng,
+            close_call_pairs: HashSet::new(),
+            collision_pairs: HashSet::new(),
         }
     }
 
+    /// Spawn a vehicle unless its lane entrance is still occupied.
     pub fn spawn(&mut self, origin: Direction, route: Route) -> bool {
-        let blocked = self
-            .vehicles
-            .iter()
-            .any(|v| v.origin == origin && v.route == route && v.distance_traveled < SAFE_DISTANCE);
+        let base_speed = self.rng.gen_range(BASE_SPEED_MIN..=BASE_SPEED_MAX);
+        let mut vehicle = Vehicle::new(self.next_id, origin, route, base_speed);
+
+        // Not on top of anyone, and far enough behind the previous vehicle in
+        // this lane that it can plan a safe crossing straight away.
+        let blocked = self.vehicles.iter().any(|v| {
+            rects_within(vehicle.bounding_box(), v.bounding_box(), STOP_GAP * 2.0)
+                || (same_lane(v, &vehicle) && v.distance_traveled < HEADWAY + 1.0)
+        });
         if blocked {
             return false;
         }
 
-        let vehicle = Vehicle::new(self.next_id, origin, route);
+        let slot = lane_slot(origin, route);
+        vehicle.zone_start = tables().first_start[slot];
+        vehicle.zone_end = tables().last_end[slot];
+
         self.next_id += 1;
         self.vehicles.push(vehicle);
         true
     }
 
     pub fn update(&mut self, dt: f64, stats: &mut Statistics) {
-        self.resolve_velocities();
+        let now = self.time;
+        self.drop_late_plans(now);
+        self.plan_crossings(now);
 
-        for vehicle in &mut self.vehicles {
-            vehicle.update(dt);
-        }
-
-        self.detect_close_calls(stats);
+        self.time += dt;
+        self.move_vehicles(dt, stats);
+        self.detect_collisions(stats);
         self.retire_finished_vehicles(stats);
     }
 
-    fn resolve_velocities(&mut self) {
-        const STOP_ZONE: f64 = LANE_WIDTH * 0.5 + VEHICLE_HEIGHT;
-        const SLOW_ZONE: f64 = LANE_WIDTH;
-
-        let snapshot: Vec<(u64, Direction, Route, f64, VehicleState, f64, f64)> = self
-            .vehicles
-            .iter()
-            .map(|v| (v.id, v.origin, v.route, v.distance_traveled, v.state, v.x, v.y))
-            .collect();
-
-        for vehicle in &mut self.vehicles {
-            let mut best_gap = f64::INFINITY;
-            for (other_id, other_origin, other_route, other_distance, ..) in &snapshot {
-                if *other_id == vehicle.id
-                    || *other_origin != vehicle.origin
-                    || *other_route != vehicle.route
-                {
-                    continue;
-                }
-                let gap = other_distance - vehicle.distance_traveled;
-                if gap > 0.0 && gap < best_gap {
-                    best_gap = gap;
+    /// A vehicle that fell behind its reservation before reaching the
+    /// intersection hands it back; it will slow down and plan again.
+    fn drop_late_plans(&mut self, now: f64) {
+        for v in &mut self.vehicles {
+            if let Some(plan) = v.plan {
+                if !v.in_or_past_zone() && v.distance_traveled < plan.distance_at(now) - LATE_TOLERANCE {
+                    v.plan = None;
                 }
             }
-
-            let follow_tier = if best_gap < SAFE_DISTANCE {
-                Tier::Stop
-            } else if best_gap < SAFE_DISTANCE * 1.5 {
-                Tier::Slow
-            } else if best_gap < SAFE_DISTANCE * 3.0 {
-                Tier::Medium
-            } else {
-                Tier::Fast
-            };
-
-            let must_yield_to = |id: u64, o: Direction, r: Route, state: VehicleState, x: f64, y: f64| {
-                if id == vehicle.id || !paths_cross(vehicle.origin, vehicle.route, o, r) {
-                    return false;
-                }
-                match state {
-                    VehicleState::InIntersection => true,
-                    VehicleState::Approaching => {
-                        id < vehicle.id && distance_to_box_entry(o, x, y) < STOP_ZONE
-                    }
-                    VehicleState::Exiting => false,
-                }
-            };
-
-            let box_tier = if vehicle.state != VehicleState::Approaching
-                || !snapshot
-                    .iter()
-                    .any(|(id, o, r, _, state, x, y)| must_yield_to(*id, *o, *r, *state, *x, *y))
-            {
-                Tier::Fast
-            } else {
-                let entry_gap = distance_to_box_entry(vehicle.origin, vehicle.x, vehicle.y);
-                if entry_gap < STOP_ZONE {
-                    Tier::Stop
-                } else if entry_gap < SLOW_ZONE {
-                    Tier::Slow
-                } else {
-                    Tier::Fast
-                }
-            };
-
-            vehicle.velocity = follow_tier.min(box_tier).velocity();
         }
     }
 
-    fn detect_close_calls(&self, stats: &mut Statistics) {
+    /// Every vehicle approaching the intersection books the earliest arrival
+    /// at which it reaches its conflict zones while no crossing vehicle is in
+    /// them, slowing down as needed. Vehicles holding a booking keep trying
+    /// for an earlier one. Oldest vehicles plan first.
+    fn plan_crossings(&mut self, now: f64) {
+        for i in 0..self.vehicles.len() {
+            if self.vehicles[i].in_or_past_zone() {
+                continue;
+            }
+            if let Some(plan) = self.find_plan(i, now) {
+                self.vehicles[i].plan = Some(plan);
+            }
+        }
+    }
+
+    fn find_plan(&self, i: usize, now: f64) -> Option<Plan> {
+        let me = &self.vehicles[i];
+        let d = me.distance_traveled;
+        if let Some(p) = me.plan {
+            if p.arrival() - p.time_at(d) <= (me.zone_start - d) / p.cruise_speed() + 1e-6 {
+                return None; // already heading in at full speed
+            }
+        }
+
+        let leader = self
+            .vehicles
+            .iter()
+            .filter(|o| o.id != me.id && same_lane(o, me) && o.distance_traveled > d)
+            .min_by(|a, b| a.distance_traveled.total_cmp(&b.distance_traveled));
+        let leader_plan = match leader {
+            Some(l) => Some((l, l.plan?)),
+            None => None,
+        };
+        let cruise = leader_plan.map_or(me.base_speed, |(_, lp)| me.base_speed.min(lp.cruise_speed()));
+
+        let mut candidates: Vec<Plan> = Vec::new();
+        for pair in PLAN_PROFILES {
+            if pair.0 == pair.1 {
+                candidates.push(Plan::new(now, d, cruise, me.zone_start, pair, 1.0));
+            } else {
+                for k in 1..SWITCH_POINTS {
+                    let f = k as f64 / SWITCH_POINTS as f64;
+                    candidates.push(Plan::new(now, d, cruise, me.zone_start, pair, f));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| a.arrival().total_cmp(&b.arrival()));
+
+        candidates.into_iter().find(|plan| {
+            let improves = match me.plan {
+                None => true,
+                Some(old) => plan.arrival() < old.arrival() - 0.05 && never_behind(me, plan, &old),
+            };
+            improves
+                && leader_plan.map_or(true, |(l, lp)| follows_safely(me, plan, l, &lp))
+                && !self.clashes(i, plan)
+        })
+    }
+
+    /// Does this candidate booking overlap, in time, with any crossing
+    /// vehicle's booking for the zone they share?
+    fn clashes(&self, i: usize, plan: &Plan) -> bool {
+        let me = &self.vehicles[i];
+        let mi = lane_slot(me.origin, me.route);
+        self.vehicles.iter().enumerate().any(|(j, other)| {
+            if j == i {
+                return false;
+            }
+            let Some(op) = other.plan else { return false };
+            let oj = lane_slot(other.origin, other.route);
+            let (Some((x0, x1)), Some((y0, y1))) = (tables().zones[mi][oj], tables().zones[oj][mi]) else {
+                return false;
+            };
+            if other.distance_traveled > y1 {
+                return false;
+            }
+            let (a_in, a_out) = (plan.time_at(x0), plan.time_at(x1));
+            let (b_in, b_out) = (op.time_at(y0), op.time_at(y1));
+            a_in < b_out + WINDOW_BUFFER && b_in < a_out + WINDOW_BUFFER
+        })
+    }
+
+    /// Move every vehicle one frame. Planned vehicles follow their booking
+    /// exactly; unplanned ones drive by radar and stop at their line. The
+    /// radar and the final clearance check stay on as safety nets.
+    fn move_vehicles(&mut self, dt: f64, stats: &mut Statistics) {
+        let now = self.time;
+        let mut boxes: Vec<Rect> = self.vehicles.iter().map(|v| v.bounding_box()).collect();
+        let planned: Vec<bool> = self.vehicles.iter().map(|v| v.plan.is_some()).collect();
+
+        for i in 0..self.vehicles.len() {
+            let me = &self.vehicles[i];
+            let d = me.distance_traveled;
+            let before_zone = !me.in_or_past_zone();
+
+            // Between two booked vehicles on different lanes the bookings
+            // already keep them apart, so the radar leaves them to it (the
+            // clearance check below is still the emergency brake). Everything
+            // else the radar watches.
+            let radar_free = me.radar_free_distance(|probe, _| {
+                boxes.iter().enumerate().any(|(j, other)| {
+                    let relevant = !(planned[i] && planned[j]) || same_lane(me, &self.vehicles[j]);
+                    j != i && relevant && rects_within(probe, *other, MIN_GAP)
+                })
+            });
+
+            let (tier, mut step) = match me.plan {
+                Some(plan) => {
+                    let tier = plan.tier_at(d);
+                    let step = (plan.distance_at(now) - d).max(0.0);
+                    let cap = SpeedTier::for_free_distance(radar_free);
+                    if cap < SpeedTier::Full {
+                        (tier.min(cap), step.min(me.base_speed * cap.factor() * dt))
+                    } else {
+                        (tier, step)
+                    }
+                }
+                None => {
+                    // No booking yet: ease off well before the line (more
+                    // time for a slot to open, so fewer full stops), and hang
+                    // back a full headway behind the vehicle ahead at its
+                    // speed so a safe booking stays possible.
+                    let mut free = radar_free;
+                    if before_zone {
+                        free = free.min((me.zone_start - STOP_GAP - d) / UNPLANNED_CAUTION);
+                    }
+                    let tier = SpeedTier::for_free_distance(free);
+                    let mut step = me.base_speed * tier.factor() * dt;
+                    if let Some(l) = self
+                        .vehicles
+                        .iter()
+                        .filter(|o| same_lane(o, me) && o.distance_traveled > d)
+                        .min_by(|a, b| a.distance_traveled.total_cmp(&b.distance_traveled))
+                    {
+                        let gap = l.distance_traveled - d;
+                        if gap < HEADWAY + FOLLOW_BAND {
+                            let catch_up = ((gap - HEADWAY) / FOLLOW_BAND).clamp(0.0, 1.0);
+                            step = step.min(l.velocity * dt + catch_up * step);
+                        }
+                    }
+                    if before_zone {
+                        // Without a booking a vehicle never enters a zone.
+                        step = step.min((me.zone_start - 1.0 - d).max(0.0));
+                    }
+                    (tier, step)
+                }
+            };
+
+            if step > 0.0 {
+                let candidate = me.box_after(step);
+                let blocker = (0..boxes.len()).find(|&j| j != i && rects_within(candidate, boxes[j], MIN_GAP));
+                if let Some(j) = blocker {
+                    step = 0.0;
+                    let (a, b) = (me.id, self.vehicles[j].id);
+                    if self.close_call_pairs.insert((a.min(b), a.max(b))) {
+                        stats.record_close_call();
+                    }
+                }
+            }
+
+            let v = &mut self.vehicles[i];
+            if step > 0.0 {
+                v.advance(step);
+                boxes[i] = v.bounding_box();
+                v.tier = tier;
+            } else {
+                v.tier = SpeedTier::Stop;
+                v.has_stopped = true;
+            }
+            v.velocity = step / dt;
+        }
+    }
+
+    /// Independent check that the vehicles really never overlap; counted
+    /// once per pair so the statistic stays meaningful.
+    fn detect_collisions(&mut self, stats: &mut Statistics) {
         for i in 0..self.vehicles.len() {
             for j in (i + 1)..self.vehicles.len() {
-                let a = &self.vehicles[i];
-                let b = &self.vehicles[j];
-                if !is_safe_distance(a, b) {
-                    stats.record_close_call();
+                let (a, b) = (&self.vehicles[i], &self.vehicles[j]);
+                if rects_within(a.bounding_box(), b.bounding_box(), 0.0)
+                    && self.collision_pairs.insert((a.id.min(b.id), a.id.max(b.id)))
+                {
+                    stats.record_collision();
                 }
             }
         }
@@ -188,158 +390,130 @@ impl IntersectionManager {
     }
 }
 
+/// A follower's booking must keep it at least HEADWAY behind where its
+/// leader's booking puts the leader, all the way off the screen. Both
+/// timelines are piecewise linear, so checking the ends and the points
+/// where either changes speed is enough.
+fn follows_safely(f: &Vehicle, fp: &Plan, l: &Vehicle, lp: &Plan) -> bool {
+    let lo = f.distance_traveled;
+    let hi = f.path_length.min(l.path_length - HEADWAY);
+    if hi <= lo {
+        return true;
+    }
+    let [a, b] = fp.breakpoints();
+    let [c, e] = lp.breakpoints();
+    [lo, hi, a, b, c - HEADWAY, e - HEADWAY]
+        .into_iter()
+        .filter(|s| *s >= lo && *s <= hi)
+        .all(|s| fp.time_at(s) >= lp.time_at(s + HEADWAY))
+}
+
+/// Switching to `new` must never put the vehicle behind where `old` said it
+/// would be, or a follower that planned around `old` could catch it.
+fn never_behind(v: &Vehicle, new: &Plan, old: &Plan) -> bool {
+    let (lo, hi) = (v.distance_traveled, v.path_length);
+    let [a, b] = new.breakpoints();
+    let [c, e] = old.breakpoints();
+    [lo, hi, a, b, c, e]
+        .into_iter()
+        .filter(|s| *s >= lo && *s <= hi)
+        .all(|s| new.time_at(s) <= old.time_at(s) + 1e-9)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vehicle::{Direction, Route};
-
-    fn boxes_overlap(a: &Vehicle, b: &Vehicle) -> bool {
-        let (ax, ay, aw, ah) = a.bounding_box();
-        let (bx, by, bw, bh) = b.bounding_box();
-        ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
-    }
 
     #[test]
-    #[ignore]
-    fn generate_conflict_table() {
-        let dirs = [Direction::North, Direction::South, Direction::East, Direction::West];
-        let routes = [Route::Left, Route::Straight, Route::Right];
-        let lanes: Vec<(Direction, Route)> = dirs.iter().flat_map(|&d| routes.iter().map(move |&r| (d, r))).collect();
-
-        let dt = 1.0 / 60.0;
-        let run_ticks = 400;
-
-        let closest_approach = |lane_a: (Direction, Route), lane_b: (Direction, Route), offset_ticks: i32| -> f64 {
-            let mut a = Vehicle::new(0, lane_a.0, lane_a.1);
-            let mut b = Vehicle::new(1, lane_b.0, lane_b.1);
-            a.velocity = VELOCITY_FAST;
-            b.velocity = VELOCITY_FAST;
-
-            let start = offset_ticks.min(0);
-            let end = run_ticks.max(offset_ticks + run_ticks);
-
-            let mut min_dist = f64::INFINITY;
-            for global_tick in start..end {
-                let a_tick = global_tick;
-                let b_tick = global_tick - offset_ticks;
-                let a_active = a_tick >= 0 && a_tick < run_ticks;
-                let b_active = b_tick >= 0 && b_tick < run_ticks;
-
-                if a_active {
-                    a.update(dt);
-                }
-                if b_active {
-                    b.update(dt);
-                }
-                if a_active && b_active {
-                    let dist = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
-                    if dist < min_dist {
-                        min_dist = dist;
+    fn right_turns_only_brush_straight_lanes() {
+        // A right turn hugs the corner; the only thing it comes near is a
+        // straight lane beside it when the car snaps round.
+        for &o in &DIRECTIONS {
+            for &o2 in &DIRECTIONS {
+                for &r2 in &[Route::Left, Route::Right] {
+                    if (o, Route::Right) != (o2, r2) {
+                        assert!(!paths_cross(o, Route::Right, o2, r2), "{:?} right vs {:?} {:?}", o, o2, r2);
                     }
                 }
-            }
-            min_dist
-        };
-
-        for i in 0..lanes.len() {
-            for j in (i + 1)..lanes.len() {
-                let (oa, ra) = lanes[i];
-                let (ob, rb) = lanes[j];
-
-                let mut worst = f64::INFINITY;
-                for offset_ticks in -300..=300 {
-                    let d = closest_approach((oa, ra), (ob, rb), offset_ticks);
-                    if d < worst {
-                        worst = d;
-                    }
-                }
-
-                let safe = worst >= SAFE_DISTANCE;
-                println!(
-                    "({:?},{:?}) vs ({:?},{:?}): closest={:.1}px -> {}",
-                    oa, ra, ob, rb, worst, if safe { "SAFE" } else { "conflict" }
-                );
             }
         }
     }
 
-    #[test]
-    fn no_collisions_under_heavy_random_traffic() {
-        let dirs = [Direction::North, Direction::South, Direction::East, Direction::West];
-        let routes = [Route::Left, Route::Straight, Route::Right];
-
-        let mut manager = IntersectionManager::new();
+    /// Runs `total` random vehicles, trying a spawn every `spawn_every`
+    /// ticks, and checks that nothing ever overlaps and everything drains.
+    fn run_traffic(seed: u64, spawn_every: i64, total: u32) -> Statistics {
+        let mut manager = IntersectionManager::with_rng(StdRng::seed_from_u64(seed));
         let mut stats = Statistics::new();
         let dt = 1.0 / 60.0;
+        let mut rng = StdRng::seed_from_u64(seed + 1);
 
-        let mut rng: u64 = 0x2545F4914F6CDD1D;
-        let mut next_roll = || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
-
-        let cooldown_ticks = (SPAWN_COOLDOWN_MS as f64 / 1000.0 / dt) as i64;
-        let mut last_spawn_tick = [-cooldown_ticks; 4];
-
-        let total_spawns = 1000;
+        let mut tiers_seen = HashSet::new();
         let mut spawned = 0;
-        let mut tick = 0u32;
+        let mut tick = 0i64;
 
         loop {
-            if spawned < total_spawns {
-                let roll = next_roll();
-                let d = (roll as usize) % 4;
-                if tick as i64 - last_spawn_tick[d] >= cooldown_ticks {
-                    last_spawn_tick[d] = tick as i64;
-                    if manager.spawn(dirs[d], routes[(roll as usize / 4) % 3]) {
-                        spawned += 1;
-                    }
-                }
+            if spawned < total
+                && tick % spawn_every == 0
+                && manager.spawn(DIRECTIONS[rng.gen_range(0..4)], ROUTES[rng.gen_range(0..3)])
+            {
+                spawned += 1;
             }
 
-            manager.resolve_velocities();
-            for v in &mut manager.vehicles {
-                v.update(dt);
-            }
+            manager.update(dt, &mut stats);
 
+            for v in &manager.vehicles {
+                tiers_seen.insert(v.tier);
+            }
             for i in 0..manager.vehicles.len() {
                 for j in (i + 1)..manager.vehicles.len() {
-                    if boxes_overlap(&manager.vehicles[i], &manager.vehicles[j]) {
-                        for v in &manager.vehicles {
-                            eprintln!(
-                                "id={} origin={:?} route={:?} in_box={} x={:.2} y={:.2} v={:.1} d={:.2}",
-                                v.id, v.origin, v.route, v.in_box, v.x, v.y, v.velocity, v.distance_traveled,
-                            );
-                        }
-                        panic!(
-                            "collision between vehicles {} and {} at tick {}",
-                            manager.vehicles[i].id,
-                            manager.vehicles[j].id,
-                            tick,
-                        );
-                    }
+                    let (a, b) = (&manager.vehicles[i], &manager.vehicles[j]);
+                    assert!(
+                        !rects_within(a.bounding_box(), b.bounding_box(), 0.0),
+                        "collision between {} ({:?} {:?}) and {} ({:?} {:?}) at tick {}",
+                        a.id, a.origin, a.route, b.id, b.origin, b.route, tick,
+                    );
                 }
             }
 
-            manager.retire_finished_vehicles(&mut stats);
-
             tick += 1;
-            if spawned >= total_spawns && manager.vehicles.is_empty() {
+            if spawned >= total && manager.vehicles.is_empty() {
                 break;
             }
-            if tick >= 150_000 {
+            if tick >= 300_000 {
                 for v in &manager.vehicles {
                     eprintln!(
-                        "stuck id={} origin={:?} route={:?} in_box={} x={:.1} y={:.1} v={:.1} d={:.1}",
-                        v.id, v.origin, v.route, v.in_box, v.x, v.y, v.velocity, v.distance_traveled,
+                        "stuck id={} origin={:?} route={:?} x={:.1} y={:.1} d={:.1} tier={:?} plan={}",
+                        v.id, v.origin, v.route, v.x, v.y, v.distance_traveled, v.tier, v.plan.is_some(),
                     );
                 }
                 panic!("simulation never drained - possible deadlock");
             }
         }
 
-        assert_eq!(stats.vehicles_passed, total_spawns);
+        assert_eq!(stats.vehicles_passed, total);
+        assert_eq!(stats.collisions, 0);
+        assert_eq!(stats.close_calls, 0, "safety net had to intervene");
+        assert!(tiers_seen.len() >= 3, "need at least 3 velocities, saw {:?}", tiers_seen);
+        eprintln!(
+            "spawn_every={} ticks={} stopped={}/{} tiers={:?}",
+            spawn_every, tick, stats.vehicles_stopped, total, tiers_seen
+        );
+        stats
+    }
+
+    #[test]
+    fn flood_traffic_never_collides_or_deadlocks() {
+        run_traffic(7, 1, 1000);
+    }
+
+    /// At the random-mode spawn rate every vehicle should get through by
+    /// changing speed alone, without ever coming to a stop.
+    #[test]
+    fn random_mode_traffic_flows_without_stopping() {
+        let every = (RANDOM_SPAWN_INTERVAL_MS as f64 / 1000.0 * 60.0).round() as i64;
+        for seed in [11, 23, 37, 41, 53] {
+            let stats = run_traffic(seed, every, 500);
+            assert_eq!(stats.vehicles_stopped, 0, "seed {}: some vehicles had to stop", seed);
+        }
     }
 }
