@@ -104,8 +104,9 @@ impl<'a> Renderer<'a> {
     }
 
     /// Controls hint only; statistics are shown on the Esc screen.
-    pub fn draw_hud(&mut self, random_mode: bool) {
+    pub fn draw_hud(&mut self, fps: f64, random_mode: bool) {
         let lines = [
+            format!("FPS: {:.0}", fps),
             format!("Random (R): {}", if random_mode { "on" } else { "off" }),
             "P pause  D debug  Esc stats".to_string(),
         ];

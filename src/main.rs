@@ -38,6 +38,7 @@ fn main() -> Result<(), String> {
     let mut stats = Statistics::new();
 
     let mut last_frame = Instant::now();
+    let mut fps = 0.0;
     let mut paused = false;
     let mut debug = false;
     // First Esc ends the simulation and shows the statistics window; a
@@ -68,6 +69,9 @@ fn main() -> Result<(), String> {
         // Cap dt so a stalled frame (window drag, etc.) can't teleport vehicles.
         let dt = now.duration_since(last_frame).as_secs_f64().min(config::MAX_DT);
         last_frame = now;
+        if dt > 0.0 {
+            fps = fps * 0.9 + (1.0 / dt) * 0.1;
+        }
 
         if finished {
             renderer.draw_stats_screen(&stats);
@@ -89,7 +93,7 @@ fn main() -> Result<(), String> {
             if debug {
                 renderer.draw_debug(&manager.vehicles);
             }
-            renderer.draw_hud(spawner.random_mode);
+            renderer.draw_hud(fps, spawner.random_mode);
             if paused {
                 renderer.draw_paused();
             }
