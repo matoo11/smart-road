@@ -81,11 +81,12 @@ impl<'a> Renderer<'a> {
     }
 
     /// Live statistics in the top-left corner while the simulation runs.
-    pub fn draw_hud(&mut self, stats: &Statistics, fps: f64, vehicles: usize, random_mode: bool) {
-        let mut lines = vec![format!("FPS: {:.0}", fps), format!("On road: {}", vehicles)];
-        lines.extend(stats.lines());
-        lines.push(format!("Random (R): {}", if random_mode { "on" } else { "off" }));
-        lines.push("P pause  D debug  Esc stats".to_string());
+    /// Controls hint only; statistics are shown on the Esc screen.
+    pub fn draw_hud(&mut self, random_mode: bool) {
+        let lines = [
+            format!("Random (R): {}", if random_mode { "on" } else { "off" }),
+            "P pause  D debug  Esc stats".to_string(),
+        ];
 
         self.canvas.set_draw_color(PANEL_COLOR);
         self.canvas.fill_rect(Rect::new(6, 6, 300, lines.len() as u32 * 20 + 10)).ok();
