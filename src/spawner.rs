@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use rand::seq::SliceRandom;
 
-use crate::config::RANDOM_SPAWN_INTERVAL_MS;
+use crate::config::{RANDOM_SPAWN_INTERVAL_MS, SIM_SPEED};
 use crate::vehicle::{Direction, Route};
 
 /// Picks routes for new vehicles. Key presses spawn immediately (the
@@ -31,7 +31,7 @@ impl Spawner {
             return None;
         }
         let now = Instant::now();
-        let interval = Duration::from_millis(RANDOM_SPAWN_INTERVAL_MS);
+        let interval = Duration::from_millis(RANDOM_SPAWN_INTERVAL_MS / SIM_SPEED as u64);
         if self.last_random.is_some_and(|t| now.duration_since(t) < interval) {
             return None;
         }

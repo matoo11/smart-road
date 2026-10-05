@@ -80,7 +80,9 @@ fn main() -> Result<(), String> {
                 if let Some((origin, route)) = spawner.try_random_spawn() {
                     manager.spawn(origin, route);
                 }
-                manager.update(dt, &mut stats);
+                for _ in 0..config::SIM_SPEED {
+                    manager.update(dt, &mut stats);
+                }
             }
 
             renderer.clear();

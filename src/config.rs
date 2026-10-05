@@ -31,7 +31,12 @@ pub const MIN_GAP: f64 = 2.0;
 
 // Random mode (R) spawns one vehicle this often: about as much traffic as
 // the intersection can carry while every vehicle keeps moving.
+// (Measured in simulation time, so fast-forward doesn't thin out traffic.)
 pub const RANDOM_SPAWN_INTERVAL_MS: u64 = 1200;
+
+// Fast-forward: simulation steps run per rendered frame. Each step keeps the
+// normal dt, so the collision logic sees exactly the same step size.
+pub const SIM_SPEED: u32 = 2;
 
 pub const FPS: u32 = 60;
 pub const FRAME_TIME_MS: u32 = 1000 / FPS;
