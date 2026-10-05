@@ -7,7 +7,7 @@ use sdl2::video::{Window, WindowContext};
 
 use crate::config::*;
 use crate::physics;
-use crate::stats::Statistics;
+use crate::stats::{Statistics, Tone};
 use crate::vehicle::Vehicle;
 
 const GRASS_COLOR: Color = Color::RGB(30, 32, 38);
@@ -19,6 +19,14 @@ const MEDIAN_COLOR: Color = Color::RGB(224, 178, 62);
 const TEXT_COLOR: Color = Color::RGB(235, 235, 235);
 const HUD_COLOR: Color = Color::RGB(255, 90, 80);
 const PANEL_COLOR: Color = Color::RGBA(0, 0, 0, 170);
+const PANEL_BG_COLOR: Color = Color::RGB(36, 39, 47);
+const TILE_COLOR: Color = Color::RGB(46, 50, 60);
+const DIVIDER_COLOR: Color = Color::RGB(64, 68, 80);
+const LABEL_COLOR: Color = Color::RGB(160, 164, 176);
+const MUTED_COLOR: Color = Color::RGB(120, 124, 136);
+const GOOD_COLOR: Color = Color::RGB(110, 200, 120);
+const WARN_COLOR: Color = Color::RGB(240, 180, 70);
+const BAD_COLOR: Color = Color::RGB(255, 90, 80);
 const DEBUG_BOX_COLOR: Color = Color::RGBA(0, 255, 0, 80);
 const DEBUG_RADAR_COLOR: Color = Color::RGBA(255, 0, 0, 40);
 const DEBUG_ZONE_COLOR: Color = Color::RGBA(255, 255, 0, 25);
@@ -69,6 +77,21 @@ impl<'a> Renderer<'a> {
         })
     }
 
+    fn text_width(&self, text: &str, title: bool) -> i32 {
+        let font = if title { &self.title_font } else { &self.font };
+        font.size_of(text).map(|(w, _)| w as i32).unwrap_or(0)
+    }
+
+    fn draw_text_centered(&mut self, text: &str, y: i32, color: Color, title: bool) {
+        let x = CENTER_X as i32 - self.text_width(text, title) / 2;
+        self.draw_text(text, x, y, color, title).ok();
+    }
+
+    fn draw_text_right(&mut self, text: &str, right: i32, y: i32, color: Color) {
+        let x = right - self.text_width(text, false);
+        self.draw_text(text, x, y, color, false).ok();
+    }
+
     fn draw_text(&mut self, text: &str, x: i32, y: i32, color: Color, title: bool) -> Result<(), String> {
         let font = if title { &self.title_font } else { &self.font };
         let surface = font.render(text).blended(color).map_err(|e| e.to_string())?;
@@ -80,7 +103,6 @@ impl<'a> Renderer<'a> {
         self.canvas.copy(&texture, None, Rect::new(x, y, q.width, q.height))
     }
 
-    /// Live statistics in the top-left corner while the simulation runs.
     /// Controls hint only; statistics are shown on the Esc screen.
     pub fn draw_hud(&mut self, random_mode: bool) {
         let lines = [
@@ -117,17 +139,55 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// The end-of-simulation statistics window shown after Esc.
+    /// The end-of-simulation statistics window shown after Esc: a centred
+    /// panel with one tile per group of statistics.
     pub fn draw_stats_screen(&mut self, stats: &Statistics) {
+        const PANEL_W: i32 = 600;
+        const PANEL_H: i32 = 470;
+        const PAD: i32 = 30;
+        const GAP: i32 = 20;
+        const TILE_W: i32 = (PANEL_W - PAD * 2 - GAP) / 2;
+        const TILE_H: i32 = 130;
+
         self.canvas.set_draw_color(GRASS_COLOR);
         self.canvas.clear();
 
-        let x = CENTER_X as i32 - 200;
-        self.draw_text("Statistics", x, 200, TEXT_COLOR, true).ok();
-        for (i, line) in stats.lines().iter().enumerate() {
-            self.draw_text(line, x, 270 + i as i32 * 32, HUD_COLOR, false).ok();
+        let left = CENTER_X as i32 - PANEL_W / 2;
+        let top = CENTER_Y as i32 - PANEL_H / 2;
+        self.canvas.set_draw_color(PANEL_BG_COLOR);
+        self.canvas.fill_rect(Rect::new(left, top, PANEL_W as u32, PANEL_H as u32)).ok();
+        self.canvas.set_draw_color(MEDIAN_COLOR);
+        self.canvas.fill_rect(Rect::new(left, top, PANEL_W as u32, 4)).ok();
+
+        self.draw_text_centered("Statistics", top + 22, TEXT_COLOR, true);
+        self.draw_text_centered("Simulation ended", top + 66, MUTED_COLOR, false);
+        self.canvas.set_draw_color(DIVIDER_COLOR);
+        self.canvas.fill_rect(Rect::new(left + PAD, top + 98, (PANEL_W - PAD * 2) as u32, 1)).ok();
+
+        for (i, (section, rows)) in stats.sections().iter().enumerate() {
+            let tx = left + PAD + (i as i32 % 2) * (TILE_W + GAP);
+            let ty = top + 116 + (i as i32 / 2) * (TILE_H + GAP);
+
+            self.canvas.set_draw_color(TILE_COLOR);
+            self.canvas.fill_rect(Rect::new(tx, ty, TILE_W as u32, TILE_H as u32)).ok();
+            self.canvas.set_draw_color(MEDIAN_COLOR);
+            self.canvas.fill_rect(Rect::new(tx, ty, 3, TILE_H as u32)).ok();
+
+            self.draw_text(section, tx + 18, ty + 14, MEDIAN_COLOR, false).ok();
+            for (r, (label, value, tone)) in rows.iter().enumerate() {
+                let y = ty + 52 + r as i32 * 36;
+                let color = match tone {
+                    Tone::Neutral => TEXT_COLOR,
+                    Tone::Good => GOOD_COLOR,
+                    Tone::Warn => WARN_COLOR,
+                    Tone::Bad => BAD_COLOR,
+                };
+                self.draw_text(label, tx + 18, y, LABEL_COLOR, false).ok();
+                self.draw_text_right(value, tx + TILE_W - 18, y, color);
+            }
         }
-        self.draw_text("Press Esc again to exit", x, 560, TEXT_COLOR, false).ok();
+
+        self.draw_text_centered("Press Esc again to exit", top + PANEL_H - 40, MUTED_COLOR, false);
     }
 
     pub fn clear(&mut self) {

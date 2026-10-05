@@ -1,6 +1,15 @@
 use crate::physics::velocity_from;
 use crate::vehicle::Vehicle;
 
+/// How a value should be coloured on the statistics screen.
+#[derive(Clone, Copy)]
+pub enum Tone {
+    Neutral,
+    Good,
+    Warn,
+    Bad,
+}
+
 pub struct Statistics {
     pub vehicles_passed: u32,
     pub max_velocity: f64,
@@ -51,9 +60,9 @@ impl Statistics {
         self.collisions += 1;
     }
 
-    /// One line per statistic, shared by the in-game overlay, the Esc
-    /// statistics window and the terminal summary.
-    pub fn lines(&self) -> Vec<String> {
+    /// Statistics grouped for the Esc screen: (section, rows of
+    /// (label, value, tone)).
+    pub fn sections(&self) -> Vec<(&'static str, Vec<(&'static str, String, Tone)>)> {
         let passed = self.vehicles_passed > 0;
         let or_dash = |v: f64, unit: &str| {
             if passed {
@@ -62,16 +71,41 @@ impl Statistics {
                 "-".to_string()
             }
         };
+        let count = |n: u32, bad: Tone| (n.to_string(), if n == 0 { Tone::Good } else { bad });
+        let (close_calls, close_tone) = count(self.close_calls, Tone::Warn);
+        let (collisions, collision_tone) = count(self.collisions, Tone::Bad);
         vec![
-            format!("Vehicles passed:  {}", self.vehicles_passed),
-            format!("Had to stop:      {}", self.vehicles_stopped),
-            format!("Max velocity:     {}", or_dash(self.max_velocity, "px/s")),
-            format!("Min velocity:     {}", or_dash(self.min_velocity, "px/s")),
-            format!("Max time:         {}", or_dash(self.max_time, "s")),
-            format!("Min time:         {}", or_dash(self.min_time, "s")),
-            format!("Close calls:      {}", self.close_calls),
-            format!("Collisions:       {}", self.collisions),
+            ("TRAFFIC", vec![
+                ("Vehicles passed", self.vehicles_passed.to_string(), Tone::Neutral),
+                ("Had to stop", self.vehicles_stopped.to_string(), Tone::Neutral),
+            ]),
+            ("VELOCITY", vec![
+                ("Max", or_dash(self.max_velocity, "px/s"), Tone::Neutral),
+                ("Min", or_dash(self.min_velocity, "px/s"), Tone::Neutral),
+            ]),
+            ("TIME", vec![
+                ("Max", or_dash(self.max_time, "s"), Tone::Neutral),
+                ("Min", or_dash(self.min_time, "s"), Tone::Neutral),
+            ]),
+            ("SAFETY", vec![
+                ("Close calls", close_calls, close_tone),
+                ("Collisions", collisions, collision_tone),
+            ]),
         ]
+    }
+
+    /// One line per statistic, for the terminal summary.
+    pub fn lines(&self) -> Vec<String> {
+        self.sections()
+            .into_iter()
+            .flat_map(|(section, rows)| {
+                rows.into_iter().map(move |(label, value, _)| {
+                    let name = format!("{} {}", label, section.to_lowercase());
+                    let name = if label == "Max" || label == "Min" { name } else { label.to_string() };
+                    format!("{:<18}{}", format!("{}:", name), value)
+                })
+            })
+            .collect()
     }
 
     pub fn summary(&self) -> String {
