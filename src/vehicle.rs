@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use crate::config::*;
-use crate::physics::{conflict_box, rects_within, Rect};
+use crate::physics::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
@@ -16,13 +16,6 @@ pub enum Route {
     Left,
     Straight,
     Right,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VehicleState {
-    Approaching,
-    InIntersection,
-    Exiting,
 }
 
 /// The velocities the intersection can assign, as a fraction of the
@@ -236,7 +229,6 @@ pub struct Vehicle {
     pub id: u64,
     pub origin: Direction,
     pub route: Route,
-    pub state: VehicleState,
     path: Path,
 
     pub x: f64,
@@ -248,10 +240,8 @@ pub struct Vehicle {
     pub velocity: f64,
     pub distance_traveled: f64,
 
-    /// Path distance where this route first comes near a crossing route,
-    /// and where it is clear of all of them again.
+    /// Path distance where this route first comes near a crossing route.
     pub zone_start: f64,
-    pub zone_end: f64,
     pub path_length: f64,
     pub plan: Option<Plan>,
     pub has_stopped: bool,
@@ -269,7 +259,6 @@ impl Vehicle {
             id,
             origin: o,
             route: r,
-            state: VehicleState::Approaching,
             path,
             x,
             y,
@@ -279,7 +268,6 @@ impl Vehicle {
             velocity: base_speed,
             distance_traveled: 0.0,
             zone_start: f64::INFINITY,
-            zone_end: 0.0,
             path_length: path.length(),
             plan: None,
             has_stopped: false,
@@ -304,13 +292,6 @@ impl Vehicle {
         self.x = x;
         self.y = y;
         self.angle = a;
-
-        let in_box = rects_within(self.bounding_box(), conflict_box(), 0.0);
-        self.state = match (self.state, in_box) {
-            (VehicleState::Approaching, true) => VehicleState::InIntersection,
-            (VehicleState::InIntersection, false) => VehicleState::Exiting,
-            (s, _) => s,
-        };
     }
 
     pub fn bounding_box(&self) -> Rect {
@@ -320,10 +301,10 @@ impl Vehicle {
     /// How far the vehicle can move along its path before `blocked` reports
     /// that its box would hit something. Scans up to RADAR_LENGTH ahead, so
     /// the radar follows the route round a turn instead of looking straight on.
-    pub fn radar_free_distance(&self, blocked: impl Fn(Rect, f64) -> bool) -> f64 {
+    pub fn radar_free_distance(&self, blocked: impl Fn(Rect) -> bool) -> f64 {
         let mut s = RADAR_STEP;
         while s <= RADAR_LENGTH {
-            if blocked(self.box_after(s), s) {
+            if blocked(self.box_after(s)) {
                 return s - RADAR_STEP;
             }
             s += RADAR_STEP;

@@ -54,9 +54,7 @@ fn main() -> Result<(), String> {
                 Action::Escape => finished = true,
                 _ if finished => {}
                 Action::Spawn(origin) if !paused => {
-                    if let Some(route) = spawner.try_spawn(origin) {
-                        manager.spawn(origin, route);
-                    }
+                    manager.spawn(origin, spawner::random_route());
                 }
                 Action::ToggleRandom => spawner.random_mode = !spawner.random_mode,
                 Action::TogglePause => paused = !paused,

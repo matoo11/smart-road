@@ -22,10 +22,6 @@ impl Spawner {
         }
     }
 
-    pub fn try_spawn(&mut self, _origin: Direction) -> Option<Route> {
-        Some(random_route())
-    }
-
     pub fn try_random_spawn(&mut self) -> Option<(Direction, Route)> {
         if !self.random_mode {
             return None;
@@ -50,7 +46,7 @@ fn random_direction() -> Direction {
     *DIRECTIONS.choose(&mut rand::thread_rng()).unwrap()
 }
 
-fn random_route() -> Route {
+pub fn random_route() -> Route {
     const ROUTES: [Route; 3] = [Route::Left, Route::Straight, Route::Right];
     *ROUTES.choose(&mut rand::thread_rng()).unwrap()
 }

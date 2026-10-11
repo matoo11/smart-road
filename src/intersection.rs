@@ -54,7 +54,6 @@ struct RouteTables {
     /// vehicle on it could touch a vehicle on route j.
     zones: [[Option<(f64, f64)>; 12]; 12],
     first_start: [f64; 12],
-    last_end: [f64; 12],
 }
 
 /// Conflict zones between every pair of routes, worked out once from the
@@ -78,7 +77,6 @@ fn tables() -> &'static RouteTables {
         let mut t = RouteTables {
             zones: [[None; 12]; 12],
             first_start: [f64::INFINITY; 12],
-            last_end: [0.0; 12],
         };
         for i in 0..12 {
             for j in 0..12 {
@@ -99,7 +97,6 @@ fn tables() -> &'static RouteTables {
                     let z = (lo - 1.0, hi + 1.0);
                     t.zones[i][j] = Some(z);
                     t.first_start[i] = t.first_start[i].min(z.0);
-                    t.last_end[i] = t.last_end[i].max(z.1);
                 }
             }
         }
@@ -156,9 +153,7 @@ impl IntersectionManager {
             return false;
         }
 
-        let slot = lane_slot(origin, route);
-        vehicle.zone_start = tables().first_start[slot];
-        vehicle.zone_end = tables().last_end[slot];
+        vehicle.zone_start = tables().first_start[lane_slot(origin, route)];
 
         self.next_id += 1;
         self.vehicles.push(vehicle);
@@ -287,7 +282,7 @@ impl IntersectionManager {
             // already keep them apart, so the radar leaves them to it (the
             // clearance check below is still the emergency brake). Everything
             // else the radar watches.
-            let radar_free = me.radar_free_distance(|probe, _| {
+            let radar_free = me.radar_free_distance(|probe| {
                 boxes.iter().enumerate().any(|(j, other)| {
                     let relevant = !(planned[i] && planned[j]) || same_lane(me, &self.vehicles[j]);
                     j != i && relevant && rects_within(probe, *other, MIN_GAP)
